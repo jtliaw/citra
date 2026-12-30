@@ -1,0 +1,239 @@
+diff --git a/externals/CMakeLists.txt b/externals/CMakeLists.txt
+index 19f766ff0..a7838e7f9 100644
+--- a/externals/CMakeLists.txt
++++ b/externals/CMakeLists.txt
+@@ -11,15 +11,15 @@ target_include_directories(catch-single-include INTERFACE catch/single_include)
+ # Crypto++
+ add_subdirectory(cryptopp)
+ 
+-# Dynarmic
++# Dynarmic (prebuilt separately, so its newer fmt does not clash with ours)
+ if (ARCHITECTURE_x86_64 OR ARCHITECTURE_ARM64)
+     if (ARCHITECTURE_x86_64)
+-        # Dynarmic will skip defining xbyak if it's already defined, we then define it below
+         add_library(xbyak INTERFACE)
+     endif()
+-    option(DYNARMIC_TESTS OFF)
+-    set(DYNARMIC_NO_BUNDLED_FMT ON)
+-    add_subdirectory(dynarmic)
++    file(GLOB_RECURSE DYNARMIC_LIBS "${DYNARMIC_PREBUILT}/build/*.a")
++    add_library(dynarmic INTERFACE)
++    target_include_directories(dynarmic INTERFACE "${DYNARMIC_PREBUILT}/src")
++    target_link_libraries(dynarmic INTERFACE -Wl,--start-group ${DYNARMIC_LIBS} -Wl,--end-group)
+ endif()
+ 
+ # libfmt
+diff --git a/src/android/app/build.gradle b/src/android/app/build.gradle
+index c06d01f3c..1bb9cad07 100644
+--- a/src/android/app/build.gradle
++++ b/src/android/app/build.gradle
+@@ -67,6 +67,7 @@ android {
+                         "-DENABLE_WEB_SERVICE=0", // Don't use web services
+                         "-DANDROID_ARM_NEON=true", // cryptopp requires Neon to work
+                         "-DENABLE_CUBEB=1",
++                        "-DDYNARMIC_PREBUILT=${System.getenv('DYNARMIC_PREBUILT')}",
+                         "-DANDROID_STL=c++_static",
+                         "-DCMAKE_BUILD_TYPE=Release",
+                         "-DCMAKE_CXX_FLAGS_RELEASE=-Ofast"
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.cpp b/src/core/arm/dynarmic/arm_dynarmic.cpp
+index 81686c00a..855d9fe47 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.cpp
++++ b/src/core/arm/dynarmic/arm_dynarmic.cpp
+@@ -3,8 +3,7 @@
+ // Refer to the license.txt file included.
+ 
+ #include <cstring>
+-#include <dynarmic/A32/a32.h>
+-#include <dynarmic/A32/context.h>
++#include <dynarmic/interface/A32/a32.h>
+ #include "common/assert.h"
+ #include "common/microprofile.h"
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+@@ -16,6 +15,27 @@
+ #include "core/memory.h"
+ #include "core/settings.h"
+ 
++struct DynarmicState {
++    std::array<u32, 16> regs{};
++    std::array<u32, 64> ext_regs{};
++    u32 cpsr = 0;
++    u32 fpscr = 0;
++};
++
++static void Store(const Dynarmic::A32::Jit& jit, DynarmicState& s) {
++    s.regs = jit.Regs();
++    s.ext_regs = jit.ExtRegs();
++    s.cpsr = jit.Cpsr();
++    s.fpscr = jit.Fpscr();
++}
++
++static void Restore(Dynarmic::A32::Jit& jit, const DynarmicState& s) {
++    jit.Regs() = s.regs;
++    jit.ExtRegs() = s.ext_regs;
++    jit.SetCpsr(s.cpsr);
++    jit.SetFpscr(s.fpscr);
++}
++
+ class DynarmicThreadContext final : public ARM_Interface::ThreadContext {
+ public:
+     DynarmicThreadContext() {
+@@ -24,36 +44,36 @@ public:
+     ~DynarmicThreadContext() override = default;
+ 
+     void Reset() override {
+-        ctx.Regs() = {};
+-        ctx.SetCpsr(0);
+-        ctx.ExtRegs() = {};
+-        ctx.SetFpscr(0);
++        ctx.regs = {};
++        ctx.cpsr = 0;
++        ctx.ext_regs = {};
++        ctx.fpscr = 0;
+         fpexc = 0;
+     }
+ 
+     u32 GetCpuRegister(std::size_t index) const override {
+-        return ctx.Regs()[index];
++        return ctx.regs[index];
+     }
+     void SetCpuRegister(std::size_t index, u32 value) override {
+-        ctx.Regs()[index] = value;
++        ctx.regs[index] = value;
+     }
+     u32 GetCpsr() const override {
+-        return ctx.Cpsr();
++        return ctx.cpsr;
+     }
+     void SetCpsr(u32 value) override {
+-        ctx.SetCpsr(value);
++        ctx.cpsr = value;
+     }
+     u32 GetFpuRegister(std::size_t index) const override {
+-        return ctx.ExtRegs()[index];
++        return ctx.ext_regs[index];
+     }
+     void SetFpuRegister(std::size_t index, u32 value) override {
+-        ctx.ExtRegs()[index] = value;
++        ctx.ext_regs[index] = value;
+     }
+     u32 GetFpscr() const override {
+-        return ctx.Fpscr();
++        return ctx.fpscr;
+     }
+     void SetFpscr(u32 value) override {
+-        ctx.SetFpscr(value);
++        ctx.fpscr = value;
+     }
+     u32 GetFpexc() const override {
+         return fpexc;
+@@ -65,7 +85,7 @@ public:
+ private:
+     friend class ARM_Dynarmic;
+ 
+-    Dynarmic::A32::Context ctx;
++    DynarmicState ctx;
+     u32 fpexc;
+ };
+ 
+@@ -104,7 +124,7 @@ public:
+     void InterpreterFallback(VAddr pc, std::size_t num_instructions) override {
+         // Should never happen.
+         UNREACHABLE_MSG("InterpeterFallback reached with pc = 0x{:08x}, code = 0x{:08x}, num = {}",
+-                        pc, MemoryReadCode(pc), num_instructions);
++                        pc, MemoryRead32(pc), num_instructions);
+     }
+ 
+     void CallSVC(std::uint32_t swi) override {
+@@ -131,10 +151,13 @@ public:
+         case Dynarmic::A32::Exception::Yield:
+         case Dynarmic::A32::Exception::PreloadData:
+         case Dynarmic::A32::Exception::PreloadDataWithIntentToWrite:
++        case Dynarmic::A32::Exception::PreloadInstruction:
+             return;
++        default:
++            break;
+         }
+         ASSERT_MSG(false, "ExceptionRaised(exception = {}, pc = {:08X}, code = {:08X})",
+-                   static_cast<std::size_t>(exception), pc, MemoryReadCode(pc));
++                   static_cast<std::size_t>(exception), pc, MemoryRead32(pc));
+     }
+ 
+     void AddTicks(std::uint64_t ticks) override {
+@@ -258,7 +281,7 @@ void ARM_Dynarmic::SaveContext(const std::unique_ptr<ThreadContext>& arg) {
+     DynarmicThreadContext* ctx = dynamic_cast<DynarmicThreadContext*>(arg.get());
+     ASSERT(ctx);
+ 
+-    jit->SaveContext(ctx->ctx);
++    Store(*jit, ctx->ctx);
+     ctx->fpexc = fpexc;
+ }
+ 
+@@ -266,7 +289,7 @@ void ARM_Dynarmic::LoadContext(const std::unique_ptr<ThreadContext>& arg) {
+     const DynarmicThreadContext* ctx = dynamic_cast<DynarmicThreadContext*>(arg.get());
+     ASSERT(ctx);
+ 
+-    jit->LoadContext(ctx->ctx);
++    Restore(*jit, ctx->ctx);
+     fpexc = ctx->fpexc;
+ }
+ 
+@@ -293,21 +316,21 @@ Memory::PageTable* ARM_Dynarmic::GetPageTable() const {
+ 
+ void ARM_Dynarmic::SetPageTable(Memory::PageTable* page_table) {
+     current_page_table = page_table;
+-    Dynarmic::A32::Context ctx{};
++    DynarmicState ctx{};
+     if (jit) {
+-        jit->SaveContext(ctx);
++        Store(*jit, ctx);
+     }
+ 
+     auto iter = jits.find(current_page_table);
+     if (iter != jits.end()) {
+         jit = iter->second.get();
+-        jit->LoadContext(ctx);
++        Restore(*jit, ctx);
+         return;
+     }
+ 
+     auto new_jit = MakeJit();
+     jit = new_jit.get();
+-    jit->LoadContext(ctx);
++    Restore(*jit, ctx);
+     jits.emplace(current_page_table, std::move(new_jit));
+ }
+ 
+@@ -321,6 +344,7 @@ void ARM_Dynarmic::ServeBreak() {
+ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
+     Dynarmic::A32::UserConfig config;
+     config.callbacks = cb.get();
++    config.arch_version = Dynarmic::A32::ArchVersion::v6K;
+     config.page_table = &current_page_table->pointers;
+     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
+     config.define_unpredictable_behaviour = true;
+diff --git a/src/core/arm/dynarmic/arm_dynarmic.h b/src/core/arm/dynarmic/arm_dynarmic.h
+index 1b31aa1c2..7a126d284 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic.h
++++ b/src/core/arm/dynarmic/arm_dynarmic.h
+@@ -6,7 +6,7 @@
+ 
+ #include <map>
+ #include <memory>
+-#include <dynarmic/A32/a32.h>
++#include <dynarmic/interface/A32/a32.h>
+ #include "common/common_types.h"
+ #include "core/arm/arm_interface.h"
+ #include "core/arm/dynarmic/arm_dynarmic_cp15.h"
+diff --git a/src/core/arm/dynarmic/arm_dynarmic_cp15.h b/src/core/arm/dynarmic/arm_dynarmic_cp15.h
+index 30ab08ac8..9ebe9c644 100644
+--- a/src/core/arm/dynarmic/arm_dynarmic_cp15.h
++++ b/src/core/arm/dynarmic/arm_dynarmic_cp15.h
+@@ -5,7 +5,7 @@
+ #pragma once
+ 
+ #include <memory>
+-#include <dynarmic/A32/coprocessor.h>
++#include <dynarmic/interface/A32/coprocessor.h>
+ #include "common/common_types.h"
+ 
+ struct CP15State {
