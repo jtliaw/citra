@@ -22,6 +22,8 @@ jobs:
         run: |
           git apply --ignore-whitespace port.patch
           sed -i "s/-DCMAKE_CXX_FLAGS_RELEASE=-Ofast/-DCMAKE_CXX_FLAGS_RELEASE=-Ofast $COMPAT/" src/android/app/build.gradle
+      - name: Add missing shortcuts.xml
+        run: echo '<shortcuts xmlns:android="http://schemas.android.com/apk/res/android" />' > src/android/app/src/main/res/xml/shortcuts.xml
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
