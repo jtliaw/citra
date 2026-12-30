@@ -5,6 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: 29.0.14206865
+      COMPAT: "-DBOOST_NO_CXX98_FUNCTION_BASE -D_LIBCPP_ENABLE_CXX17_REMOVED_UNARY_BINARY_FUNCTION"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -18,7 +19,9 @@ jobs:
           git submodule sync -q
           git submodule update --init --recursive
       - name: Apply port patch
-        run: git apply --ignore-whitespace port.patch
+        run: |
+          git apply --ignore-whitespace port.patch
+          sed -i "s/-DCMAKE_CXX_FLAGS_RELEASE=-Ofast/-DCMAKE_CXX_FLAGS_RELEASE=-Ofast $COMPAT/" src/android/app/build.gradle
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -38,6 +41,7 @@ jobs:
           $CMAKE/cmake -S . -B build -G Ninja -DCMAKE_MAKE_PROGRAM=$CMAKE/ninja \
             -DCMAKE_TOOLCHAIN_FILE=$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake \
             -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
+            -DCMAKE_CXX_FLAGS="$COMPAT" \
             -DCMAKE_BUILD_TYPE=Release -DDYNARMIC_USE_BUNDLED_EXTERNALS=ON -DDYNARMIC_FRONTENDS=A32 \
             -DDYNARMIC_TESTS=OFF -DDYNARMIC_WARNINGS_AS_ERRORS=OFF -DCMAKE_POLICY_DEFAULT_CMP0167=OLD \
             -DBoost_INCLUDE_DIR=$GITHUB_WORKSPACE/externals/boost \
